@@ -60,7 +60,7 @@ function readBody(req) {
   });
 }
 
-async function handle(req, res) {
+async function handle(req, res, getRegistry) {
   const core = await loadCore();
   let pathname = '/';
   try { pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname; }
@@ -99,12 +99,20 @@ async function handle(req, res) {
     if (req.method === 'POST' && route === '/api/delete') {
       const body = await readBody(req);
       const ids = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
-      sendJson(res, 200, core.deleteSessions(ids, { apply: body.apply === true, includePinned: body.includePinned === true }));
+      const result = core.deleteSessions(ids, { apply: body.apply === true, includePinned: body.includePinned === true });
+      // 运行态同步：磁盘删完还要从宿主内存权威（workspaceRegistry）里剔掉，
+      // 否则宿主下一次整份回写会把刚删掉的 id 全部写回来。
+      if (result && result.applied) result.registry = await core.pruneRegistry(getRegistry && getRegistry(), result.removedIds);
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === 'POST' && route === '/api/sync-ghosts') {
       const body = await readBody(req);
-      sendJson(res, 200, core.syncGhosts({ apply: body.apply === true }));
+      const result = core.syncGhosts({ apply: body.apply === true });
+      if (result && result.applied && result.ghostIds && result.ghostIds.length) {
+        result.registry = await core.pruneRegistry(getRegistry && getRegistry(), result.ghostIds);
+      }
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === 'POST' && route === '/api/restore') {
@@ -140,7 +148,7 @@ async function guarded(fn) {
 }
 
 /** 工具定义按需建（要拿到 core 才能干活），所以注册时用延迟解析的 execute。 */
-function toolDefinitions(getCore) {
+function toolDefinitions(getCore, getRegistry) {
   return [
     {
       name: 'session_del_list',
@@ -206,14 +214,16 @@ function toolDefinitions(getCore) {
           const core = await getCore();
           const raw = (args && args.ids) ?? [];
           const ids = Array.isArray(raw) ? raw : String(raw).split(/[,\s]+/).filter(Boolean);
-          return core.deleteSessions(ids, { apply: args && args.apply === true, includePinned: args && args.includePinned === true });
+          const result = core.deleteSessions(ids, { apply: args && args.apply === true, includePinned: args && args.includePinned === true });
+          if (result && result.applied) result.registry = await core.pruneRegistry(getRegistry && getRegistry(), result.removedIds);
+          return result;
         });
       },
     },
     {
       name: 'session_del_sync_ghosts',
       description:
-        '清理索引幽灵：把 workspace.json 的「工作区归属 / 归档集 / 置顶集」里指向不存在目录的 id 剔除。删完会话界面还显示旧条目、或归档计数虚高时用它。默认预演。注意：storages 是内存权威，运行中的 DSH 下次写入可能覆盖回来 ⇒ 要让改动稳定生效需重启 DSH。',
+        '清理索引幽灵：把「工作区归属 / 归档集 / 置顶集」里指向不存在目录的 id 剔除。默认预演。apply=true 时同时通过宿主 workspaceRegistry 服务做运行态同步（内存权威与磁盘一起改，界面即时刷新）；宿主服务不可用时退回只改 workspace.json，此时需重启 DSH 才稳定。',
       parameters: {
         type: 'object',
         properties: { apply: { type: 'boolean', description: 'false（默认）= 只列出；true = 真写。' } },
@@ -221,7 +231,14 @@ function toolDefinitions(getCore) {
       },
       output: TEXT_OUTPUT,
       async execute(args) {
-        return guarded(async () => (await getCore()).syncGhosts({ apply: args && args.apply === true }));
+        return guarded(async () => {
+          const core = await getCore();
+          const result = core.syncGhosts({ apply: args && args.apply === true });
+          if (result && result.applied && result.ghostIds && result.ghostIds.length) {
+            result.registry = await core.pruneRegistry(getRegistry && getRegistry(), result.ghostIds);
+          }
+          return result;
+        });
       },
     },
     {
@@ -279,8 +296,14 @@ function resilientMount(ctx, kind, build) {
 // -------------------------------------------------------------------------
 
 export function apply(ctx) {
+  // 宿主运行态服务（内存权威）：优先 ctx.get，兼容直接属性。
+  const getRegistry = () => {
+    try { return (typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined) ?? ctx.workspaceRegistry ?? null; }
+    catch { return null; }
+  };
+
   resilientMount(ctx, 'tools', (scope) => {
-    for (const def of toolDefinitions(loadCore)) {
+    for (const def of toolDefinitions(loadCore, getRegistry)) {
       scope.effect(() => scope.tools.register(def));
     }
   });
@@ -290,11 +313,27 @@ export function apply(ctx) {
       kind: 'prefix',
       path: PREFIX,
       handler: (req, res) => {
-        handle(req, res).catch((error) => {
+        handle(req, res, getRegistry).catch((error) => {
           try { sendJson(res, 500, { ok: false, message: String((error && error.message) || error) }); }
           catch { /* response already gone */ }
         });
       },
     }));
+  });
+
+  // 启动自愈：运行期间被宿主内存整份回写「复活」的幽灵 id，下次启动载入后自动剔一次。
+  // 只处理索引里有、磁盘上已经没有会话目录的 id（不会碰任何真实会话）。
+  resilientMount(ctx, 'workspaceRegistry', (scope) => {
+    const timer = setTimeout(async () => {
+      try {
+        const core = await loadCore();
+        const listed = core.listSessions();
+        const ghostIds = listed.sessions.filter((r) => r.ghost).map((r) => r.id);
+        if (!ghostIds.length) return;
+        const registry = (scope && scope.workspaceRegistry) ?? getRegistry();
+        await core.pruneRegistry(registry, ghostIds);
+      } catch { /* 自愈失败不阻塞启动；下次点「清理幽灵 ID」即可 */ }
+    }, 2500);
+    if (timer && typeof timer.unref === 'function') timer.unref();
   });
 }
