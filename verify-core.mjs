@@ -138,11 +138,29 @@ const restored = restoreTrash({ batch, names: ['session-aaaa1111-0000-0000-0000-
 check('恢复成功', restored.ok === true && restored.restored.length === 1, JSON.stringify(restored).slice(0, 300));
 check('目录回到原组', existsSync(join(home, 'sessions', GROUP, 'session-aaaa1111-0000-0000-0000-000000000001')));
 
+console.log('=== 7b. 外来 recycle-* 批次（qq-bridge 换代）只读忽略 ===');
+const RECYCLE = 'recycle-20261224174104';
+mkdirSync(join(home, 'session-trash', RECYCLE), { recursive: true });
+const trash2 = listTrash(home);
+check('listTrash 不列 recycle-* 批次', trash2.batches.every((b) => b.batch !== RECYCLE), JSON.stringify(trash2.batches.map((b) => b.batch)));
+check('listTrash 如实报 ignored 数', trash2.ignored === 1, String(trash2.ignored));
+const rr = restoreTrash({ batch: RECYCLE }, { home });
+check('restore 拒绝外来 recycle-* 批次', rr.ok === false && /qq-bridge/.test(rr.message || ''), JSON.stringify(rr).slice(0, 200));
+const rhome = mkdtempSync(join(tmpdir(), 'session-del-recycle-'));
+mkdirSync(join(rhome, 'session-trash', 'recycle-20261225000000', 'session-x'), { recursive: true });
+writeFileSync(join(rhome, 'session-trash', 'recycle-20261225000000', 'session-x', 'a.bin'), 'data');
+const rTrash = listTrash(rhome);
+const rPurge = purgeTrash({ home: rhome, apply: true, minAgeDays: 0 });
+check('recycle-* 即使非空也不被 purge 删', rTrash.batches.length === 0 && rPurge.removed.length === 0
+  && existsSync(join(rhome, 'session-trash', 'recycle-20261225000000', 'session-x', 'a.bin')), JSON.stringify(rPurge));
+rmSync(rhome, { recursive: true, force: true });
+
 console.log('=== 8. 回收区超期真删 ===');
 const pDry = purgeTrash({ home, apply: false, minAgeDays: 30 });
 check('超期预演（新批次不该被删）', pDry.candidates.length === 0, JSON.stringify(pDry.candidates));
 const pReal = purgeTrash({ home, apply: true, minAgeDays: 0 });
 check('minAgeDays=0 真删', pReal.applied === true && pReal.removed.length >= 1, JSON.stringify(pReal).slice(0, 200));
+check('purge 不删外来 recycle-* 批次', existsSync(join(home, 'session-trash', RECYCLE)));
 
 console.log('=== 9. 索引损坏时不静默 ===');
 writeFileSync(join(home, 'storages', 'workspace.json'), '{ not json', 'utf8');
@@ -186,7 +204,16 @@ const uCore = await import(pathToFileUrl(join(uroot, '1-DSH程序', 'plugins', '
 const uHome = uCore.dshHome();
 check('U-DSH 布局下推断到 <X>/1-DSH程序/.dsh', uHome === join(uroot, '1-DSH程序', '.dsh'), `推断=${uHome}`);
 check('<X>/.dsh 存在', existsSync(join(uroot, '1-DSH程序', '.dsh')));
-rmSync(uroot, { recursive: true, force: true });
+console.log('=== 10c. U-DSH 0.4 新布局推断：<ROOT>/2-数据/.dsh/profiles/desktop/node_modules/<pkg>/lib ===');
+const nroot = mkdtempSync(join(tmpdir(), 'udsh-new-'));
+const ndsh = join(nroot, '2-数据', '.dsh');
+mkdirSync(join(ndsh, 'storages'), { recursive: true });
+mkdirSync(join(ndsh, 'profiles', 'desktop', 'node_modules', 'sd-test', 'lib'), { recursive: true });
+copyFileSync(join(homedir(), '.deepseekharness', 'session-del-plugin', 'lib', 'core.js'),
+  join(ndsh, 'profiles', 'desktop', 'node_modules', 'sd-test', 'lib', 'core.js'));
+const nCore = await import(pathToFileUrl(join(ndsh, 'profiles', 'desktop', 'node_modules', 'sd-test', 'lib', 'core.js')));
+check('新布局下推断到 <ROOT>/2-数据/.dsh（不落回宿主 ~/.dsh）', nCore.dshHome() === ndsh, `推断=${nCore.dshHome()}`);
+rmSync(nroot, { recursive: true, force: true });
 rmSync(uroot, { recursive: true, force: true });
 
 rmSync(home, { recursive: true, force: true });

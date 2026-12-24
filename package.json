@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-del",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "DSH 会话清理：真删会话（移到 session-trash 可恢复）、清理索引幽灵 id、看回收区与恢复。补上界面缺失的「删除对话」。",
   "type": "module",

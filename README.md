@@ -123,6 +123,10 @@ PowerShell 脚本（自行部署，不随本仓库发布）：
   宿主下一次写入（新建会话/归档/置顶）会整份覆盖回去，刚删掉的 id 全部写回、界面持续显示幽灵。
   1.0.2 起删除 / 清理幽灵都会同步调用 `workspaceRegistry`（`lib/core.js` 的 `pruneRegistry`），
   并在启动后自动清一次残留幽灵。若运行中的进程还是旧代码，重启一次 DSH 即可载入新版。
+- **回收区只列本插件批次（1.0.3 已修）**：qq-bridge 会话换代会在 `session-trash` 建 `recycle-<时间戳>/` 目录
+  （它自己保留最近 30 个、摘要入库后自删会话目录，留下 0 字节空目录）。1.0.3 起 `listTrash` 对 `recycle-*`
+  前缀目录只读忽略（回收区不再被空批次刷屏；`restoreTrash` 拒绝、`purgeTrash` 不删），返回里带 `ignored` 计数。
+  同时 `dshHome()` 新增 U-DSH 0.4 布局推断（`<ROOT>\2-数据\.dsh\profiles\...`，不落回宿主 `~/.dsh`）。
 - **会被删的是「目录」**：正在被本进程打开的会话目录也能移动（Windows 允许 rename），
   但那个会话之后的写入会失败 —— 删之前先确认不是当前正在用的会话。
 - **不谈会话内容**：本插件只动目录与索引，不解析会话正文。
@@ -139,6 +143,7 @@ dsh-session-del/
 ├─ cordis.patch.yml    # bundle 注入声明
 ├─ icon.svg            # 面板图标
 ├─ package.json        # 插件清单（dsh.bundle / dsh.client）
+├─ cli.mjs             # 命令行入口（与插件共用 lib/core.js；DSH 没重启时也能用）
 ├─ verify-core.mjs     # 自测（全部在临时 DSH_HOME 里跑，不碰真实会话）
 └─ verify-prune.mjs    # 运行态同步自测（假 workspaceRegistry：unarchive/unpin/detach + ghostIds 返回）
 ```
@@ -149,7 +154,7 @@ dsh-session-del/
 
 ```powershell
 cd <本目录>
-node verify-core.mjs      # 42 项，全部在临时 DSH_HOME 里跑，不碰真实会话
+node verify-core.mjs      # 48 项，全部在临时 DSH_HOME 里跑，不碰真实会话
 node verify-prune.mjs     # 9 项，假 workspaceRegistry 上验运行态剔除（不碰真实状态）
 ```
 
